@@ -2,8 +2,10 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 Admin
 Username : admin1, Password : admin12345
+
 Kasir
 Username : kasir3, Password : kasir12345
+
 ## Getting Started
 
 First, run the development server:
