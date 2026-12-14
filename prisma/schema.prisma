@@ -1,0 +1,490 @@
+// SmartKasir Production Database Schema (PostgreSQL / Supabase)
+// Mendukung: Single-store multi-kasir (ADMIN & CASHIER), multi-satuan, berat/volume desimal,
+// batch kedaluwarsa FIFO/FEFO, penjualan tempo/kasbon, dan audit trail.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  ADMIN
+  CASHIER
+}
+
+enum UserStatus {
+  PENDING
+  ACTIVE
+  REJECTED
+}
+
+enum ShiftStatus {
+  OPEN
+  CLOSED
+}
+
+enum PurchaseStatus {
+  DRAFT
+  RECEIVED
+  CANCELLED
+}
+
+enum SaleStatus {
+  COMPLETED
+  VOIDED
+}
+
+enum PaymentStatus {
+  PAID
+  PARTIAL
+  UNPAID
+}
+
+enum PaymentMethod {
+  CASH
+  QRIS
+  TRANSFER
+  DEBIT
+  CREDIT_TEMPO
+}
+
+enum StockMovementType {
+  IN_PURCHASE
+  OUT_SALE
+  IN_VOID
+  ADJUSTMENT_IN
+  ADJUSTMENT_OUT
+  OPNAME_IN
+  OPNAME_OUT
+}
+
+enum OpnameStatus {
+  DRAFT
+  APPROVED
+  CANCELLED
+}
+
+enum NotificationType {
+  USER_PENDING_APPROVAL
+  USER_APPROVED
+  USER_REJECTED
+  LOW_STOCK
+  PURCHASE_RECEIVED
+  SALE_COMPLETED
+  SYSTEM
+}
+
+model ShopSetting {
+  id                    String   @id @default(uuid()) @db.Uuid
+  storeName             String   @map("store_name") @db.VarChar(120)
+  address               String   @db.Text
+  phone                 String   @db.VarChar(30)
+  receiptFooter         String   @map("receipt_footer") @db.Text
+  printerPaperWidth     String   @default("58mm") @map("printer_paper_width") @db.VarChar(10)
+  printerConnectionMode String   @default("WEBUSB") @map("printer_connection_mode") @db.VarChar(20)
+  autoPrintReceipt      Boolean  @default(true) @map("auto_print_receipt")
+  expiryAlertDays       Int      @default(30) @map("expiry_alert_days")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  @@map("shop_settings")
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String   @db.VarChar(100)
+  username     String   @unique @db.VarChar(50)
+  passwordHash String   @map("password_hash") @db.Text
+  adminPinHash String?  @map("admin_pin_hash") @db.Text
+  role         UserRole   @default(CASHIER)
+  status       UserStatus @default(ACTIVE)
+  isActive     Boolean    @default(true) @map("is_active")
+  deletedAt    DateTime?  @map("deleted_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  shifts          CashierShift[]
+  sales           Sale[]          @relation("CashierSales")
+  voidedSales     Sale[]          @relation("VoidedSales")
+  purchases       Purchase[]
+  creditPayments  CreditPayment[]
+  stockMovements  StockMovement[]
+  createdOpnames  StockOpname[]   @relation("OpnameCreator")
+  approvedOpnames StockOpname[]   @relation("OpnameApprover")
+  auditLogs       AuditLog[]
+  notifications   Notification[]  @relation("UserNotifications")
+
+  @@index([deletedAt, isActive])
+  @@map("users")
+}
+
+model CashierShift {
+  id             String      @id @default(uuid()) @db.Uuid
+  userId         String      @map("user_id") @db.Uuid
+  openingCash    Decimal     @map("opening_cash") @db.Decimal(14, 2)
+  expectedCash   Decimal     @default(0) @map("expected_cash") @db.Decimal(14, 2)
+  closingCash    Decimal?    @map("closing_cash") @db.Decimal(14, 2)
+  cashDifference Decimal?    @map("cash_difference") @db.Decimal(14, 2)
+  status         ShiftStatus @default(OPEN)
+  notes          String?     @db.Text
+  openedAt       DateTime    @default(now()) @map("opened_at")
+  closedAt       DateTime?   @map("closed_at")
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sales          Sale[]
+  creditPayments CreditPayment[]
+
+  @@index([userId, status])
+  @@map("cashier_shifts")
+}
+
+model Category {
+  id          String    @id @default(uuid()) @db.Uuid
+  name        String    @unique @db.VarChar(80)
+  description String?   @db.Text
+  isActive    Boolean   @default(true) @map("is_active")
+  products    Product[]
+
+  @@map("categories")
+}
+
+model Unit {
+  id   String @id @default(uuid()) @db.Uuid
+  code String @unique @db.VarChar(20)
+  name String @db.VarChar(50)
+
+  baseProducts  Product[]      @relation("BaseUnitProducts")
+  productUnits  ProductUnit[]
+  purchaseItems PurchaseItem[]
+
+  @@map("units")
+}
+
+model Product {
+  id           String   @id @default(uuid()) @db.Uuid
+  categoryId   String   @map("category_id") @db.Uuid
+  baseUnitId   String   @map("base_unit_id") @db.Uuid
+  sku          String   @unique @db.VarChar(50)
+  name         String   @db.VarChar(150)
+  currentStock Decimal  @default(0) @map("current_stock") @db.Decimal(12, 3)
+  minStock     Decimal  @default(0) @map("min_stock") @db.Decimal(12, 3)
+  avgCostPrice Decimal  @default(0) @map("avg_cost_price") @db.Decimal(14, 2)
+  isWeighable  Boolean  @default(false) @map("is_weighable")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  category       Category          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  baseUnit       Unit              @relation("BaseUnitProducts", fields: [baseUnitId], references: [id], onDelete: Restrict)
+  productUnits   ProductUnit[]
+  purchaseItems  PurchaseItem[]
+  saleItems      SaleItem[]
+  stockBatches   StockBatch[]
+  stockMovements StockMovement[]
+  opnameItems    StockOpnameItem[]
+
+  @@index([categoryId])
+  @@index([isActive, name])
+  @@map("products")
+}
+
+model ProductUnit {
+  id               String   @id @default(uuid()) @db.Uuid
+  productId        String   @map("product_id") @db.Uuid
+  unitId           String   @map("unit_id") @db.Uuid
+  barcode          String?  @unique @db.VarChar(60)
+  conversionFactor Decimal  @map("conversion_factor") @db.Decimal(12, 3)
+  sellPrice        Decimal  @map("sell_price") @db.Decimal(14, 2)
+  wholesalePrice   Decimal? @map("wholesale_price") @db.Decimal(14, 2)
+  wholesaleMinQty  Decimal? @map("wholesale_min_qty") @db.Decimal(12, 3)
+  isDefaultSale    Boolean  @default(false) @map("is_default_sale")
+  isActive         Boolean  @default(true) @map("is_active")
+
+  product   Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
+  unit      Unit       @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  saleItems SaleItem[]
+
+  @@unique([productId, unitId])
+  @@map("product_units")
+}
+
+model Supplier {
+  id        String     @id @default(uuid()) @db.Uuid
+  name      String     @db.VarChar(120)
+  phone     String?    @db.VarChar(30)
+  address   String?    @db.Text
+  isActive  Boolean    @default(true) @map("is_active")
+  purchases Purchase[]
+
+  @@map("suppliers")
+}
+
+model Purchase {
+  id            String         @id @default(uuid()) @db.Uuid
+  supplierId    String         @map("supplier_id") @db.Uuid
+  createdById   String         @map("created_by") @db.Uuid
+  invoiceNumber String         @unique @map("invoice_number") @db.VarChar(60)
+  status        PurchaseStatus @default(DRAFT)
+  totalAmount   Decimal        @default(0) @map("total_amount") @db.Decimal(14, 2)
+  notes         String?        @db.Text
+  purchasedAt   DateTime       @default(now()) @map("purchased_at")
+  receivedAt    DateTime?      @map("received_at")
+
+  supplier  Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  createdBy User           @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  items     PurchaseItem[]
+
+  @@index([purchasedAt, status])
+  @@map("purchases")
+}
+
+model PurchaseItem {
+  id               String    @id @default(uuid()) @db.Uuid
+  purchaseId       String    @map("purchase_id") @db.Uuid
+  productId        String    @map("product_id") @db.Uuid
+  unitId           String    @map("unit_id") @db.Uuid
+  batchNumber      String?   @map("batch_number") @db.VarChar(60)
+  expiryDate       DateTime? @map("expiry_date") @db.Date
+  qty              Decimal   @db.Decimal(12, 3)
+  conversionFactor Decimal   @map("conversion_factor") @db.Decimal(12, 3)
+  baseQty          Decimal   @map("base_qty") @db.Decimal(12, 3)
+  unitCost         Decimal   @map("unit_cost") @db.Decimal(14, 2)
+  subtotal         Decimal   @db.Decimal(14, 2)
+
+  purchase   Purchase    @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  product    Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+  unit       Unit        @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  stockBatch StockBatch?
+
+  @@map("purchase_items")
+}
+
+model Customer {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(120)
+  phone       String?  @unique @db.VarChar(30)
+  address     String?  @db.Text
+  creditLimit Decimal  @default(0) @map("credit_limit") @db.Decimal(14, 2)
+  currentDebt Decimal  @default(0) @map("current_debt") @db.Decimal(14, 2)
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  sales          Sale[]
+  creditPayments CreditPayment[]
+
+  @@map("customers")
+}
+
+model Sale {
+  id             String        @id @default(uuid()) @db.Uuid
+  idempotencyKey String        @unique @map("idempotency_key") @db.Uuid
+  receiptNumber  String        @unique @map("receipt_number") @db.VarChar(50)
+  shiftId        String        @map("shift_id") @db.Uuid
+  cashierId      String        @map("cashier_id") @db.Uuid
+  customerId     String?       @map("customer_id") @db.Uuid
+  voidedById     String?       @map("voided_by") @db.Uuid
+  subtotal       Decimal       @db.Decimal(14, 2)
+  discountAmount Decimal       @default(0) @map("discount_amount") @db.Decimal(14, 2)
+  totalAmount    Decimal       @map("total_amount") @db.Decimal(14, 2)
+  paidAmount     Decimal       @map("paid_amount") @db.Decimal(14, 2)
+  remainingDebt  Decimal       @default(0) @map("remaining_debt") @db.Decimal(14, 2)
+  changeAmount   Decimal       @default(0) @map("change_amount") @db.Decimal(14, 2)
+  paymentStatus  PaymentStatus @default(PAID) @map("payment_status")
+  status         SaleStatus    @default(COMPLETED)
+  dueDate        DateTime?     @map("due_date") @db.Date
+  voidReason     String?       @map("void_reason") @db.Text
+  createdAt      DateTime      @default(now()) @map("created_at")
+  voidedAt       DateTime?     @map("voided_at")
+
+  shift          CashierShift    @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  cashier        User            @relation("CashierSales", fields: [cashierId], references: [id], onDelete: Restrict)
+  customer       Customer?       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  voidedBy       User?           @relation("VoidedSales", fields: [voidedById], references: [id], onDelete: Restrict)
+  items          SaleItem[]
+  payments       Payment[]
+  creditPayments CreditPayment[]
+
+  @@index([createdAt, status])
+  @@index([shiftId])
+  @@index([customerId, paymentStatus])
+  @@map("sales")
+}
+
+model SaleItem {
+  id                  String  @id @default(uuid()) @db.Uuid
+  saleId              String  @map("sale_id") @db.Uuid
+  productId           String  @map("product_id") @db.Uuid
+  productUnitId       String  @map("product_unit_id") @db.Uuid
+  productNameSnapshot String  @map("product_name_snapshot") @db.VarChar(150)
+  unitNameSnapshot    String  @map("unit_name_snapshot") @db.VarChar(50)
+  qty                 Decimal @db.Decimal(12, 3)
+  conversionFactor    Decimal @map("conversion_factor") @db.Decimal(12, 3)
+  baseQty             Decimal @map("base_qty") @db.Decimal(12, 3)
+  unitPrice           Decimal @map("unit_price") @db.Decimal(14, 2)
+  costPriceSnapshot   Decimal @map("cost_price_snapshot") @db.Decimal(14, 2)
+  discountAmount      Decimal @default(0) @map("discount_amount") @db.Decimal(14, 2)
+  subtotal            Decimal @db.Decimal(14, 2)
+
+  sale        Sale            @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  product     Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  productUnit ProductUnit     @relation(fields: [productUnitId], references: [id], onDelete: Restrict)
+  batchUsages SaleItemBatch[]
+
+  @@map("sale_items")
+}
+
+model Payment {
+  id          String        @id @default(uuid()) @db.Uuid
+  saleId      String        @map("sale_id") @db.Uuid
+  method      PaymentMethod
+  amount      Decimal       @db.Decimal(14, 2)
+  referenceNo String?       @map("reference_no") @db.VarChar(80)
+  createdAt   DateTime      @default(now()) @map("created_at")
+
+  sale Sale @relation(fields: [saleId], references: [id], onDelete: Restrict)
+
+  @@map("payments")
+}
+
+model CreditPayment {
+  id           String        @id @default(uuid()) @db.Uuid
+  saleId       String        @map("sale_id") @db.Uuid
+  customerId   String        @map("customer_id") @db.Uuid
+  shiftId      String        @map("shift_id") @db.Uuid
+  receivedById String        @map("received_by") @db.Uuid
+  amount       Decimal       @db.Decimal(14, 2)
+  method       PaymentMethod @default(CASH)
+  notes        String?       @db.Text
+  paidAt       DateTime      @default(now()) @map("paid_at")
+
+  sale       Sale         @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  customer   Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  shift      CashierShift @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  receivedBy User         @relation(fields: [receivedById], references: [id], onDelete: Restrict)
+
+  @@index([customerId, paidAt])
+  @@map("credit_payments")
+}
+
+model StockBatch {
+  id              String    @id @default(uuid()) @db.Uuid
+  productId       String    @map("product_id") @db.Uuid
+  purchaseItemId  String?   @unique @map("purchase_item_id") @db.Uuid
+  batchNumber     String    @map("batch_number") @db.VarChar(60)
+  expiryDate      DateTime? @map("expiry_date") @db.Date
+  initialQty      Decimal   @map("initial_qty") @db.Decimal(12, 3)
+  remainingQty    Decimal   @map("remaining_qty") @db.Decimal(12, 3)
+  unitCostPerBase Decimal   @map("unit_cost_per_base") @db.Decimal(14, 2)
+  receivedAt      DateTime  @default(now()) @map("received_at")
+
+  product      Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  purchaseItem PurchaseItem?   @relation(fields: [purchaseItemId], references: [id], onDelete: Restrict)
+  saleUsages   SaleItemBatch[]
+
+  @@index([productId, expiryDate, receivedAt])
+  @@map("stock_batches")
+}
+
+model SaleItemBatch {
+  id             String  @id @default(uuid()) @db.Uuid
+  saleItemId     String  @map("sale_item_id") @db.Uuid
+  batchId        String  @map("batch_id") @db.Uuid
+  qtyDeducted    Decimal @map("qty_deducted") @db.Decimal(12, 3)
+  unitCostAtSale Decimal @map("unit_cost_at_sale") @db.Decimal(14, 2)
+
+  saleItem SaleItem   @relation(fields: [saleItemId], references: [id], onDelete: Restrict)
+  batch    StockBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+
+  @@map("sale_item_batches")
+}
+
+model StockMovement {
+  id            String            @id @default(uuid()) @db.Uuid
+  productId     String            @map("product_id") @db.Uuid
+  createdById   String            @map("created_by") @db.Uuid
+  movementType  StockMovementType @map("movement_type")
+  qtyChange     Decimal           @map("qty_change") @db.Decimal(12, 3)
+  stockBefore   Decimal           @map("stock_before") @db.Decimal(12, 3)
+  stockAfter    Decimal           @map("stock_after") @db.Decimal(12, 3)
+  referenceType String            @map("reference_type") @db.VarChar(40)
+  referenceId   String            @map("reference_id") @db.Uuid
+  note          String?           @db.Text
+  createdAt     DateTime          @default(now()) @map("created_at")
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  createdBy User    @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([productId, createdAt])
+  @@map("stock_movements")
+}
+
+model StockOpname {
+  id           String       @id @default(uuid()) @db.Uuid
+  createdById  String       @map("created_by") @db.Uuid
+  approvedById String?      @map("approved_by") @db.Uuid
+  opnameNumber String       @unique @map("opname_number") @db.VarChar(50)
+  status       OpnameStatus @default(DRAFT)
+  notes        String?      @db.Text
+  createdAt    DateTime     @default(now()) @map("created_at")
+  approvedAt   DateTime?    @map("approved_at")
+
+  createdBy  User              @relation("OpnameCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  approvedBy User?             @relation("OpnameApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  items      StockOpnameItem[]
+
+  @@map("stock_opnames")
+}
+
+model StockOpnameItem {
+  id            String  @id @default(uuid()) @db.Uuid
+  opnameId      String  @map("opname_id") @db.Uuid
+  productId     String  @map("product_id") @db.Uuid
+  systemStock   Decimal @map("system_stock") @db.Decimal(12, 3)
+  physicalStock Decimal @map("physical_stock") @db.Decimal(12, 3)
+  difference    Decimal @db.Decimal(12, 3)
+  note          String? @db.Text
+
+  opname  StockOpname @relation(fields: [opnameId], references: [id], onDelete: Cascade)
+  product Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@map("stock_opname_items")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  action     String   @db.VarChar(80)
+  entityType String   @map("entity_type") @db.VarChar(50)
+  entityId   String   @map("entity_id") @db.Uuid
+  oldValues  Json?    @map("old_values")
+  newValues  Json?    @map("new_values")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+model Notification {
+  id          String           @id @default(uuid()) @db.Uuid
+  recipientId String           @map("recipient_id") @db.Uuid
+  type        NotificationType
+  title       String           @db.VarChar(150)
+  message     String           @db.Text
+  link        String?          @db.VarChar(255)
+  entityType  String?          @map("entity_type") @db.VarChar(50)
+  entityId    String?          @map("entity_id") @db.Uuid
+  isRead      Boolean          @default(false) @map("is_read")
+  readAt      DateTime?        @map("read_at")
+  createdAt   DateTime         @default(now()) @map("created_at")
+
+  recipient User @relation("UserNotifications", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId, isRead, createdAt])
+  @@map("notifications")
+}
